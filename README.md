@@ -93,7 +93,7 @@ The bundle is ad-hoc signed, not notarized, hence the `xattr` step.
 **From source** (Xcode 16 or later):
 
 ```sh
-git clone --recursive https://github.com/<you>/DeepFilterAU.git
+git clone --recursive https://github.com/junyudev/DeepFilterAU.git
 cd DeepFilterAU
 ./build.sh --install
 ```
