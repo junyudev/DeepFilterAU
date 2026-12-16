@@ -1,0 +1,5 @@
+build/
+build-rtsan/
+.venv*/
+__pycache__/
+*.wav

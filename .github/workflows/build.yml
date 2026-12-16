@@ -1,0 +1,36 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-15 # Apple Silicon; BNNSGraph needs the macOS 15 SDK
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build
+        run: ./build.sh --install
+      - name: Validate with auval
+        run: |
+          auval -v aufx dfn3 DfNt
+          auval -v aufx dfnl DfNt
+      - name: Package
+        run: |
+          VERSION=$(cat VERSION)
+          ditto -c -k --keepParent build/DeepFilterAU.component "DeepFilterAU-$VERSION-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeepFilterAU
+          path: DeepFilterAU-*.zip
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" DeepFilterAU-*.zip --generate-notes

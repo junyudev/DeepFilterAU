@@ -1,0 +1,3 @@
+[submodule "third_party/AudioUnitSDK"]
+	path = third_party/AudioUnitSDK
+	url = https://github.com/apple/AudioUnitSDK.git
