@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -264,7 +265,9 @@ private:
 		for (int f = 0; f < kDf; ++f) {
 			const float mag = std::hypot(s.re[f], s.im[f]);
 			mUnitNorm[f] = mag * (1 - kAlpha) + mUnitNorm[f] * kAlpha;
-			const float inv = 1.0f / std::sqrt(mUnitNorm[f]);
+			// A silent bin can decay to zero on hosts that flush subnormal floats.
+			const float norm = std::max(mUnitNorm[f], std::numeric_limits<float>::min());
+			const float inv = 1.0f / std::sqrt(norm);
 			re[(kHist - 1) * kDf + f] = f16(s.re[f] * inv);
 			im[(kHist - 1) * kDf + f] = f16(s.im[f] * inv);
 		}

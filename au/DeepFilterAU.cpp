@@ -7,8 +7,7 @@
 //
 // Audio is summed to mono, processed in 480-sample hops, and written to every output channel.
 // The output FIFO is primed with one hop so any host buffer size works without dropouts.
-// If an engine ever produces a non-finite or absurd sample, the unit latches into a
-// latency-matched dry passthrough instead of passing garbage downstream.
+// If inference fails, use latency-matched dry hops while the engine rebuilds its history.
 #include <AudioUnitSDK/AUEffectBase.h>
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -25,8 +24,12 @@ namespace {
 
 constexpr Float64 kSampleRate = 48000.0;
 constexpr int kHop = 480;
-constexpr float kAbsurd = 8.0f; // |sample| above this means the engine misbehaved
 #define kBundleID CFSTR("dev.dfnau.DeepFilterAU")
+
+bool invalidSample(float sample) noexcept
+{
+	return !std::isfinite(sample) || std::fabs(sample) > 8.0f;
+}
 
 enum ParamID : AudioUnitParameterID { kParamAtten = 0, kParamLsnr = 1, kParamReduction = 2 };
 constexpr float kDefaultAttenDb = 20.0f;
@@ -134,7 +137,7 @@ public:
 		const size_t maxFrames = GetMaxFramesPerSlice();
 		mIn.allocate(kHop);
 		mOut.allocate(kHop + maxFrames + kHop);
-		mDry.allocate(latencySamples() + maxFrames + kHop);
+		mDry.allocate(latencySamples());
 		mMono.assign(maxFrames, 0.0f);
 		mHopIn.assign(kHop, 0.0f);
 		mHopOut.assign(kHop, 0.0f);
@@ -153,7 +156,6 @@ public:
 		if (!mEngine) return noErr; // hosts may reset before Initialize; nothing is allocated yet
 		mEngine->reset();
 		primeFifos();
-		mFaulted = false;
 		return noErr;
 	}
 
@@ -228,8 +230,7 @@ public:
 		}
 		// Never let upstream garbage reach the model or the dry path.
 		for (UInt32 i = 0; i < nFrames; ++i)
-			if (!std::isfinite(mono[i])) mono[i] = 0.0f;
-		mDry.push(mono, nFrames);
+			if (invalidSample(mono[i])) mono[i] = 0.0f;
 
 		applyAttenIfChanged();
 		UInt32 consumed = 0;
@@ -240,14 +241,8 @@ public:
 			if (mIn.size() == kHop) runHop();
 		}
 
-		// Write processed (or, after a fault, latency-matched dry) audio.
 		auto* dst0 = static_cast<float*>(out.mBuffers[0].mData);
 		mOut.pop(dst0, nFrames);
-		float dryFrame[1];
-		for (UInt32 i = 0; i < nFrames; ++i) {
-			mDry.pop(dryFrame, 1);
-			if (mFaulted) dst0[i] = dryFrame[0];
-		}
 		for (UInt32 c = 1; c < nOut; ++c) std::copy_n(dst0, nFrames, static_cast<float*>(out.mBuffers[c].mData));
 		return noErr;
 	}
@@ -261,7 +256,16 @@ private:
 		mOut.clear();
 		mOut.pushZeros(kHop);
 		mDry.clear();
-		mDry.pushZeros(static_cast<size_t>(latencySamples()));
+		mDry.pushZeros(mVariant.engineDelay());
+		mDryHops = 0;
+		clearMeters();
+	}
+
+	void clearMeters() noexcept
+	{
+		mReduction = 0.0f;
+		SetParameter(kParamLsnr, 0.0f);
+		SetParameter(kParamReduction, 0.0f);
 	}
 
 	void applyAttenIfChanged() noexcept
@@ -275,36 +279,41 @@ private:
 	void runHop() noexcept
 	{
 		mIn.pop(mHopIn.data(), kHop);
-		float* outHop = mHopOut.data();
-		if (mFaulted) {
-			std::fill_n(outHop, kHop, 0.0f);
-		} else {
-			const float lsnr = mEngine->process(mHopIn.data(), outHop);
-			bool bad = !std::isfinite(lsnr);
-			float eIn = 1e-12f, eOut = 1e-12f;
-			for (int i = 0; i < kHop && !bad; ++i) {
-				bad = !std::isfinite(outHop[i]) || std::fabs(outHop[i]) > kAbsurd;
-				eIn += mHopIn[i] * mHopIn[i];
-				eOut += outHop[i] * outHop[i];
-			}
-			if (bad) {
-				mFaulted = true;
-				std::fill_n(outHop, kHop, 0.0f);
-			} else {
-				SetParameter(kParamLsnr, lsnr);
-				const float removed = 10.0f * std::log10(eIn / eOut);
-				mReduction += 0.2f * (std::clamp(removed, 0.0f, 60.0f) - mReduction);
-				SetParameter(kParamReduction, mReduction);
-			}
+		// Both paths share the output FIFO, including its one hop of extra latency.
+		float dry[kHop];
+		mDry.push(mHopIn.data(), kHop);
+		mDry.pop(dry, kHop);
+
+		const float lsnr = mEngine->process(mHopIn.data(), mHopOut.data());
+		if (!std::isfinite(lsnr) || std::any_of(mHopOut.begin(), mHopOut.end(), invalidSample)) {
+			mEngine->reset();
+			clearMeters();
+			// Cover this failure and all startup hops without flushing in-flight audio.
+			mDryHops = 1 + mVariant.engineDelay() / kHop;
 		}
-		mOut.push(outHop, kHop);
+		if (mDryHops > 0) {
+			--mDryHops;
+			mOut.push(dry, kHop);
+			return;
+		}
+
+		mOut.push(mHopOut.data(), kHop);
+		float eIn = 1e-12f, eOut = 1e-12f;
+		for (int i = 0; i < kHop; ++i) {
+			eIn += mHopIn[i] * mHopIn[i];
+			eOut += mHopOut[i] * mHopOut[i];
+		}
+		const float removed = 10.0f * std::log10(eIn / eOut);
+		mReduction += 0.2f * (std::clamp(removed, 0.0f, 60.0f) - mReduction);
+		SetParameter(kParamLsnr, lsnr);
+		SetParameter(kParamReduction, mReduction);
 	}
 
 	Variant mVariant = kStandard;
 	std::unique_ptr<dfau::Engine> mEngine;
 	float mAppliedAtten = kDefaultAttenDb;
 	float mReduction = 0.0f;
-	bool mFaulted = false;
+	int mDryHops = 0;
 	bool mPassthrough = false;
 	Ring mIn, mOut, mDry;
 	std::vector<float> mMono, mHopIn, mHopOut;

@@ -71,8 +71,8 @@ output correlates at 1.00000 (difference −53.7 dB) and DFN3 Low Latency at 0.9
 - **Fast.** About 0.33 ms of compute per 10 ms of audio for `DFN3` on an M4 Max: 4× less than the
   official runtime and about 3 % of one core. See [Performance](#performance).
 - **One knob.** Attenuation Limit trades naturalness for silence.
-- **Fail-safe.** Garbage input is sanitized; if the network ever produced a non-finite sample, the
-  plugin switches to latency-matched dry audio instead of passing noise bursts downstream.
+- **Fail-safe.** The plugin sanitizes invalid samples before processing. If inference fails, it
+  resets the model and plays latency-matched dry audio until fresh output is ready.
 - **Local and private.** No network access, no account, no subscription.
 
 ## Install
@@ -148,7 +148,7 @@ flowchart LR
   low-latency weights, published only as ONNX, are recovered into PyTorch and checked against
   onnxruntime.
 - **[`au/DeepFilterAU.cpp`](au/DeepFilterAU.cpp):** the AUv2 effect built on Apple's AudioUnitSDK,
-  handling hop buffering, parameters, latency reporting and the fault latch.
+  handling hop buffering, parameters, latency reporting and automatic fault recovery.
 
 ## FAQ
 
@@ -178,6 +178,8 @@ Attenuation Limit helps at the cost of some naturalness.
 build/tools/aubench build/DeepFilterAU.component dfn3 in.wav out.wav --block random      # any buffer size
 build/tools/aubench build/DeepFilterAU.component dfnl in.wav out.wav --block 128 --paced 20  # real-time cost
 tools/rtsan.sh in.wav                        # RealtimeSanitizer (brew install llvm)
+clang++ -std=c++23 -O2 tools/test_normalization.cpp build/obj/BnnsEngine.o -framework Accelerate -o build/tools/test_normalization
+build/tools/test_normalization               # sustained tone with flush-to-zero enabled
 auval -v aufx dfn3 DfNt && auval -v aufx dfnl DfNt   # Apple's Audio Unit validator
 ```
 
